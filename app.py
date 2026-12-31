@@ -780,11 +780,7 @@ def toggle_member(mid):
 
 @app.route("/admin/order/<int:oid>/status", methods=["POST"])
 @admin_required
-def set_order(oid):
-    status = request.form.get("status")
-    allowed = {
-        "pending", "confirmed", "shipped",
-        "delivered", "cancelled", "returned"
+
     }
     if status not in allowed:
         abort(400)
@@ -794,7 +790,16 @@ def set_order(oid):
             "SELECT * FROM orders WHERE id=?", (oid,)
         ).fetchone()
         if not order_row:
-            abort(404)
+def set_order(oid):
+    status = request.form.get("status")
+    allowed = {
+        "pending", "confirmed", "shipped",
+        "delivered", "cancelled", "returned"
+           
+
+
+
+        
 
         old_status = order_row["status"]
         was_cancelled = old_status in ("cancelled", "returned")
