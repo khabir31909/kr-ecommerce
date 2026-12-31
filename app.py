@@ -2,11 +2,13 @@ import os
 import sqlite3
 import secrets
 import string
+from pathlib import Path
+from werkzeug.utils import secure_filename
 from functools import wraps
 
 from flask import (
     Flask, request, redirect, url_for, session, flash,
-    render_template_string, abort
+    render_template_string, abort, send_from_directory
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -24,7 +26,11 @@ app.secret_key = os.environ.get(
 
 # প্রথম অ্যাডমিন বানাতে নিচের লাইনে নিজের নিবন্ধিত ১১ সংখ্যার নম্বর বসান।
 # অ্যাডমিন তৈরি হওয়ার পর নম্বরটি আবার 01XXXXXXXXX করে দিন।
-ADMIN_PHONE = os.environ.get("KR_ADMIN_PHONE", "01XXXXXXXXX").strip()
+ADMIN_PHONE = os.environ.get("KR_ADMIN_PHONE", "01636078308").strip()
+UPLOAD_DIR = os.path.join(APP_DIR, "uploads")
+ALLOWED_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif"}
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 
 
 def db():
@@ -82,23 +88,36 @@ def init_db():
             status TEXT DEFAULT 'approved',
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS expenses(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            amount REAL NOT NULL CHECK(amount >= 0),
+            note TEXT DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
         """)
+        # Safe, additive migrations: existing member/order data is preserved.
+        cols = {row[1] for row in c.execute("PRAGMA table_info(products)").fetchall()}
+        if "image" not in cols:
+            c.execute("ALTER TABLE products ADD COLUMN image TEXT DEFAULT ''")
         c.commit()
 
 
 def bootstrap_admin():
-    """Promote the matching registered account once, if no admin exists."""
+    """Make the configured registered phone the site administrator."""
     phone = ADMIN_PHONE.strip()
-    if len(phone) != 11 or not phone.startswith("01"):
+    if len(phone) != 11 or not phone.startswith("01") or not phone.isdigit():
         return
     with db() as c:
-        has_admin = c.execute(
-            "SELECT 1 FROM members WHERE is_admin=1 LIMIT 1"
+        target = c.execute(
+            "SELECT id FROM members WHERE phone=? AND active=1",
+            (phone,)
         ).fetchone()
-        if not has_admin:
+        if target:
+            c.execute("UPDATE members SET is_admin=0")
             c.execute(
-                "UPDATE members SET is_admin=1 WHERE phone=?",
-                (phone,)
+                "UPDATE members SET is_admin=1 WHERE id=?",
+                (target["id"],)
             )
             c.commit()
 
@@ -223,6 +242,23 @@ def page(title, body, **ctx):
     )
 
 
+def save_product_image(file):
+    if not file or not file.filename:
+        return None
+    filename = secure_filename(file.filename)
+    if "." not in filename or filename.rsplit(".", 1)[1].lower() not in ALLOWED_IMAGE_EXTENSIONS:
+        raise ValueError("শুধু JPG, PNG, WEBP বা GIF ছবি দিন।")
+    ext = filename.rsplit(".", 1)[1].lower()
+    stored = secrets.token_hex(16) + "." + ext
+    file.save(os.path.join(UPLOAD_DIR, stored))
+    return stored
+
+
+@app.route("/uploads/<path:filename>")
+def uploaded_file(filename):
+    return send_from_directory(UPLOAD_DIR, filename)
+
+
 @app.route("/")
 def home():
     with db() as c:
@@ -240,6 +276,7 @@ def home():
     <div class="grid">
     {% for p in products %}
     <div class="card">
+    {% if p.image %}<img src="{{ url_for('uploaded_file', filename=p.image) }}" alt="{{ p.name }}" style="width:100%;max-height:220px;object-fit:cover;border-radius:10px">{% endif %}
     <h3>{{ p.name }}</h3><p>{{ p.description }}</p>
     <div class="price">৳{{ '%.2f'|format(p.price) }}</div>
     <a class="btn" href="{{ url_for('order', product_id=p.id) }}">অর্ডার করুন</a>
@@ -344,6 +381,10 @@ def dashboard():
             "SELECT COUNT(*) n FROM members WHERE referrer_id=?",
             (member["id"],)
         ).fetchone()["n"]
+        referred_members = c.execute(
+            "SELECT kr_id,name,phone,active,created_at FROM members WHERE referrer_id=? ORDER BY id DESC",
+            (member["id"],)
+        ).fetchall()
         orders = c.execute(
             "SELECT * FROM orders WHERE member_id=? ORDER BY id DESC",
             (member["id"],)
@@ -372,6 +413,10 @@ def dashboard():
     <input readonly value="{{ link }}" onclick="this.select()">
     <p class="muted">লিংকটি কপি করে শেয়ার করুন। যোগ্য অর্ডারের নিট লাভের ৫% কমিশন।</p>
     </div>
+    <div class="card"><h2>আমার রেফার করা সদস্য ({{ refs }})</h2>
+    <table><tr><th>KR ID</th><th>নাম</th><th>মোবাইল</th><th>যোগদানের তারিখ</th><th>অবস্থা</th></tr>
+    {% for r in referred_members %}<tr><td>{{ r.kr_id }}</td><td>{{ r.name }}</td><td>{{ r.phone }}</td><td>{{ r.created_at }}</td><td>{{ 'সক্রিয়' if r.active else 'বন্ধ' }}</td></tr>
+    {% else %}<tr><td colspan="5">এখনো কেউ আপনার রেফারেল লিংকে যোগ দেয়নি।</td></tr>{% endfor %}</table></div>
     <div class="card"><h2>আমার অর্ডার</h2>
     <table><tr><th>অর্ডার</th><th>পরিমাণ</th><th>অবস্থা</th><th>তারিখ</th></tr>
     {% for o in orders %}
@@ -379,7 +424,7 @@ def dashboard():
     <td>{{ o.status }}</td><td>{{ o.created_at }}</td></tr>
     {% else %}<tr><td colspan="4">কোনো অর্ডার নেই।</td></tr>{% endfor %}
     </table></div>
-    """, member=member, refs=refs, commission=commission, link=link, orders=orders)
+    """, member=member, refs=refs, commission=commission, link=link, orders=orders, referred_members=referred_members)
 
 
 @app.route("/shop")
@@ -392,7 +437,7 @@ def shop():
     return page("দোকান", """
     <h1>আমাদের পণ্য</h1><div class="grid">
     {% for p in products %}
-    <div class="card"><h3>{{ p.name }}</h3><p>{{ p.description }}</p>
+    <div class="card">{% if p.image %}<img src="{{ url_for('uploaded_file', filename=p.image) }}" alt="{{ p.name }}" style="width:100%;max-height:220px;object-fit:cover;border-radius:10px">{% endif %}<h3>{{ p.name }}</h3><p>{{ p.description }}</p>
     <div class="price">৳{{ '%.2f'|format(p.price) }}</div>
     <p class="muted">স্টক: {{ p.stock }}</p>
     <a class="btn" href="{{ url_for('order', product_id=p.id) }}">অর্ডার করুন</a>
@@ -454,7 +499,7 @@ def order(product_id):
                     return redirect(url_for("dashboard"))
 
     return page("অর্ডার", """
-    <div class="card"><h1>{{ product.name }}</h1>
+    <div class="card">{% if product.image %}<img src="{{ url_for('uploaded_file', filename=product.image) }}" alt="{{ product.name }}" style="width:100%;max-height:280px;object-fit:contain">{% endif %}<h1>{{ product.name }}</h1>
     <p>{{ product.description }}</p>
     <p class="price">৳{{ '%.2f'|format(product.price) }}</p>
     <form method="post">
@@ -478,13 +523,23 @@ def admin():
             LEFT JOIN members r ON m.referrer_id=r.id ORDER BY m.id DESC"""
         ).fetchall()
         orders = c.execute(
-            """SELECT o.*,m.name member_name,p.name product_name
+            """SELECT o.*,m.name member_name,m.phone member_phone,p.name product_name
             FROM orders o LEFT JOIN members m ON m.id=o.member_id
             LEFT JOIN products p ON p.id=o.product_id ORDER BY o.id DESC"""
         ).fetchall()
+        pending_count = c.execute(
+            "SELECT COUNT(*) n FROM orders WHERE status='pending'"
+        ).fetchone()["n"]
         products = c.execute(
             "SELECT * FROM products ORDER BY id DESC"
         ).fetchall()
+        totals = c.execute(
+            """SELECT COALESCE(SUM(unit_price*quantity),0) sales,
+            COALESCE(SUM(unit_cost*quantity),0) costs, COUNT(*) orders_count
+            FROM orders WHERE status='delivered'"""
+        ).fetchone()
+        expense_total = c.execute("SELECT COALESCE(SUM(amount),0) n FROM expenses").fetchone()["n"]
+        expense_rows = c.execute("SELECT * FROM expenses ORDER BY id DESC LIMIT 100").fetchall()
         commissions = c.execute(
             """SELECT c.*,m.kr_id,o.id oid FROM commissions c
             JOIN members m ON m.id=c.member_id
@@ -493,8 +548,18 @@ def admin():
 
     return page("অ্যাডমিন", """
     <h1>অ্যাডমিন প্যানেল</h1>
+    {% if pending_count %}<div class="card" style="border:2px solid #d97706;background:#fff7ed">
+    <h2>🔔 নতুন অর্ডার: {{ pending_count }}টি</h2>
+    <p>নিচের অর্ডার পরিচালনা অংশে গিয়ে গ্রাহকের তথ্য দেখে অর্ডারটি কনফার্ম করুন।</p>
+    </div>{% else %}<div class="card"><p>🔔 নতুন কনফার্মের অপেক্ষায় কোনো অর্ডার নেই।</p></div>{% endif %}
+    <div class="grid"><div class="card"><div class="muted">ডেলিভারি সম্পন্ন বিক্রি</div><h2>৳{{ '%.2f'|format(totals.sales) }}</h2></div>
+    <div class="card"><div class="muted">পণ্যের খরচ</div><h2>৳{{ '%.2f'|format(totals.costs) }}</h2></div>
+    <div class="card"><div class="muted">মোট অর্ডার</div><h2>{{ totals.orders_count }}</h2></div>
+    <div class="card"><div class="muted">পণ্য খরচ বাদে লাভ</div><h2>৳{{ '%.2f'|format(totals.sales-totals.costs) }}</h2></div>
+    <div class="card"><div class="muted">অতিরিক্ত খরচ</div><h2>৳{{ '%.2f'|format(expense_total) }}</h2></div>
+    <div class="card"><div class="muted">খরচ বাদে অবশিষ্ট</div><h2>৳{{ '%.2f'|format(totals.sales-totals.costs-expense_total) }}</h2></div></div>
     <div class="card"><h2>নতুন পণ্য যোগ করুন</h2>
-    <form method="post" action="{{ url_for('add_product') }}">
+    <form method="post" enctype="multipart/form-data" action="{{ url_for('add_product') }}">
     <label>পণ্যের নাম</label><input name="name" required>
     <label>বিবরণ</label><textarea name="description"></textarea>
     <label>বিক্রয় মূল্য (৳)</label>
@@ -502,23 +567,28 @@ def admin():
     <label>প্রতি ইউনিট ক্রয়/খরচ (৳)</label>
     <input name="cost" type="number" min="0" step="0.01" required>
     <label>স্টক</label><input name="stock" type="number" min="0" required>
+    <label>পণ্যের ছবি (সর্বোচ্চ ৫ MB)</label><input name="image" type="file" accept="image/*">
     <button>পণ্য যোগ করুন</button>
     </form></div>
 
     <div class="card"><h2>পণ্য তালিকা</h2>
-    <table><tr><th>পণ্য</th><th>বিক্রয়</th><th>খরচ</th><th>স্টক</th><th>অ্যাকশন</th></tr>
-    {% for p in products %}<tr><td>{{ p.name }}</td><td>৳{{ p.price }}</td>
+    <table><tr><th>ছবি/পণ্য</th><th>বিক্রয়</th><th>খরচ</th><th>স্টক</th><th>অ্যাকশন</th></tr>
+    {% for p in products %}<tr><td>{% if p.image %}<img src="{{ url_for('uploaded_file', filename=p.image) }}" style="width:55px;height:55px;object-fit:cover">{% endif %} {{ p.name }}</td><td>৳{{ p.price }}</td>
     <td>৳{{ p.cost }}</td><td>{{ p.stock }}</td><td>
     <form method="post" action="{{ url_for('toggle_product', pid=p.id) }}">
     <button class="secondary">{{ 'বন্ধ করুন' if p.active else 'চালু করুন' }}</button>
-    </form></td></tr>{% endfor %}
+    </form><a class="btn secondary" href="{{ url_for('edit_product', pid=p.id) }}">এডিট</a>
+    <form method="post" action="{{ url_for('delete_product', pid=p.id) }}" onsubmit="return confirm('পণ্যটি মুছবেন?')"><button class="danger">ডিলিট</button></form>
+    </td></tr>{% endfor %}
     </table></div>
 
     <div class="card"><h2>অর্ডার পরিচালনা</h2>
-    <table><tr><th>#</th><th>সদস্য/পণ্য</th><th>মোট</th><th>অবস্থা</th><th>পরিবর্তন</th></tr>
+    <p>নতুন অর্ডারগুলো আগে দেখুন। গ্রাহকের নাম, ফোন ও ঠিকানা দেখে নিশ্চিত করুন।</p>
+    <table><tr><th>#</th><th>গ্রাহক</th><th>পণ্য/পরিমাণ</th><th>মোট</th><th>অবস্থা</th><th>পরিবর্তন</th></tr>
     {% for o in orders %}<tr><td>{{ o.id }}</td>
-    <td>{{ o.member_name }} / {{ o.product_name }}</td>
-    <td>৳{{ o.unit_price*o.quantity }}</td><td>{{ o.status }}</td><td>
+    <td><b>{{ o.customer_name }}</b><br>{{ o.customer_phone }}<br>{{ o.address }}<br><small>সদস্য: {{ o.member_name or 'অতিথি' }} ({{ o.member_phone or '—' }})</small></td>
+    <td>{{ o.product_name }}<br>পরিমাণ: {{ o.quantity }}</td>
+    <td>৳{{ '%.2f'|format(o.unit_price*o.quantity) }}</td><td>{{ {'pending':'নতুন—কনফার্ম বাকি','confirmed':'কনফার্ম','shipped':'পাঠানো হয়েছে','delivered':'ডেলিভারি সম্পন্ন','cancelled':'বাতিল','returned':'ফেরত'} .get(o.status,o.status) }}</td><td>
     <form method="post" action="{{ url_for('set_order', oid=o.id) }}">
     <select name="status">
     {% for s in ['pending','confirmed','shipped','delivered','cancelled','returned'] %}
@@ -539,6 +609,14 @@ def admin():
     </td></tr>{% endfor %}
     </table></div>
 
+    <div class="card"><h2>কোম্পানির অতিরিক্ত খরচ যোগ করুন</h2>
+    <form method="post" action="{{ url_for('add_expense') }}">
+    <label>খরচের নাম</label><input name="title" required>
+    <label>টাকার পরিমাণ</label><input name="amount" type="number" min="0.01" step="0.01" required>
+    <label>বিবরণ</label><textarea name="note"></textarea><button>খরচ যোগ করুন</button></form>
+    <h3>খরচের তালিকা</h3><table><tr><th>খরচ</th><th>টাকা</th><th>তারিখ</th></tr>
+    {% for e in expense_rows %}<tr><td>{{ e.title }}<div class="muted">{{ e.note }}</div></td><td>৳{{ '%.2f'|format(e.amount) }}</td><td>{{ e.created_at }}</td></tr>{% else %}<tr><td colspan="3">কোনো খরচ যোগ হয়নি।</td></tr>{% endfor %}</table></div>
+
     <div class="card"><h2>কমিশন রেকর্ড</h2>
     <p>কমিশন = (বিক্রয় মূল্য − ইউনিট খরচ) × পরিমাণ × ৫%।
     ডেলিভারি সম্পন্ন হলে তৈরি হয়; বাতিল/ফেরত হলে বাতিল হয়।</p>
@@ -547,7 +625,7 @@ def admin():
     <td>৳{{ '%.2f'|format(x.amount) }}</td><td>{{ x.status }}</td></tr>
     {% else %}<tr><td colspan="4">এখনো কমিশন নেই।</td></tr>{% endfor %}
     </table></div>
-    """, members=members, orders=orders, products=products, commissions=commissions)
+    """, members=members, orders=orders, products=products, commissions=commissions, totals=totals, expense_total=expense_total, expense_rows=expense_rows, pending_count=pending_count)
 
 
 @app.route("/admin/product/add", methods=["POST"])
@@ -559,17 +637,87 @@ def add_product():
         price = float(request.form["price"])
         cost = float(request.form["cost"])
         stock = int(request.form["stock"])
+        image = save_product_image(request.files.get("image"))
         if not name or price <= 0 or cost < 0 or stock < 0:
             raise ValueError
         with db() as c:
             c.execute(
-                """INSERT INTO products(name,description,price,cost,stock)
-                VALUES(?,?,?,?,?)""",
-                (name, description, price, cost, stock)
+                """INSERT INTO products(name,description,price,cost,stock,image)
+                VALUES(?,?,?,?,?,?)""",
+                (name, description, price, cost, stock, image or "")
             )
         flash("পণ্য যোগ হয়েছে।", "ok")
     except (ValueError, KeyError):
-        flash("পণ্যের তথ্য সঠিকভাবে দিন।", "error")
+        flash("পণ্যের তথ্য বা ছবির ধরন সঠিক নয়।", "error")
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/expense/add", methods=["POST"])
+@admin_required
+def add_expense():
+    title = request.form.get("title", "").strip()
+    note = request.form.get("note", "").strip()
+    try:
+        amount = float(request.form.get("amount", "0"))
+        if not title or amount <= 0: raise ValueError
+        with db() as c:
+            c.execute("INSERT INTO expenses(title,amount,note) VALUES(?,?,?)", (title,amount,note))
+        flash("খরচের হিসাব যোগ হয়েছে।", "ok")
+    except ValueError:
+        flash("খরচের তথ্য সঠিকভাবে দিন।", "error")
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/product/<int:pid>/edit", methods=["GET", "POST"])
+@admin_required
+def edit_product(pid):
+    with db() as c:
+        product = c.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+    if not product:
+        abort(404)
+    if request.method == "POST":
+        try:
+            name = request.form.get("name", "").strip()
+            description = request.form.get("description", "").strip()
+            price = float(request.form["price"]); cost = float(request.form["cost"]); stock = int(request.form["stock"])
+            if not name or price <= 0 or cost < 0 or stock < 0: raise ValueError
+            image = save_product_image(request.files.get("image"))
+            with db() as c:
+                if image:
+                    c.execute("UPDATE products SET name=?,description=?,price=?,cost=?,stock=?,image=? WHERE id=?", (name,description,price,cost,stock,image,pid))
+                else:
+                    c.execute("UPDATE products SET name=?,description=?,price=?,cost=?,stock=? WHERE id=?", (name,description,price,cost,stock,pid))
+            flash("পণ্য আপডেট হয়েছে।", "ok")
+            return redirect(url_for("admin"))
+        except (ValueError, KeyError):
+            flash("সঠিক তথ্য দিন।", "error")
+    return page("পণ্য এডিট", """<div class='card'><h1>পণ্য এডিট</h1>
+    <form method='post' enctype='multipart/form-data'>
+    <label>নাম</label><input name='name' value='{{ p.name }}' required>
+    <label>বিবরণ</label><textarea name='description'>{{ p.description }}</textarea>
+    <label>বিক্রয় মূল্য</label><input name='price' type='number' min='0.01' step='0.01' value='{{ p.price }}' required>
+    <label>ক্রয়/খরচ</label><input name='cost' type='number' min='0' step='0.01' value='{{ p.cost }}' required>
+    <label>স্টক</label><input name='stock' type='number' min='0' value='{{ p.stock }}' required>
+    <label>নতুন ছবি (না দিলে আগের ছবি থাকবে)</label><input name='image' type='file' accept='image/*'>
+    <button>আপডেট করুন</button><a class='btn secondary' href='{{ url_for("admin") }}'>ফিরে যান</a></form></div>""", p=product)
+
+
+@app.route("/admin/product/<int:pid>/delete", methods=["POST"])
+@admin_required
+def delete_product(pid):
+    with db() as c:
+        product = c.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+        if not product: abort(404)
+        used = c.execute("SELECT 1 FROM orders WHERE product_id=? LIMIT 1", (pid,)).fetchone()
+        if used:
+            c.execute("UPDATE products SET active=0 WHERE id=?", (pid,))
+            flash("এই পণ্যে অর্ডার আছে, তাই ডিলিট না করে বন্ধ করা হয়েছে।", "error")
+        else:
+            c.execute("DELETE FROM products WHERE id=?", (pid,))
+            if product["image"]:
+                try: os.remove(os.path.join(UPLOAD_DIR, product["image"]))
+                except OSError: pass
+            flash("পণ্য মুছে ফেলা হয়েছে।", "ok")
     return redirect(url_for("admin"))
 
 
@@ -642,6 +790,11 @@ def set_order(oid):
                 "UPDATE commissions SET status='reversed' WHERE order_id=?",
                 (oid,)
             )
+        elif old_status == "delivered" and status != "delivered":
+            c.execute(
+                "UPDATE commissions SET status='reversed' WHERE order_id=?",
+                (oid,)
+            )
         elif status == "delivered":
             ref = c.execute(
                 "SELECT referrer_id FROM members WHERE id=?",
@@ -676,11 +829,16 @@ def init_db_command():
     print("Database initialized.")
 
 
-# Initialize database when imported by Gunicorn on the hosting platform.
+@app.errorhandler(413)
+def upload_too_large(_error):
+    return page("ফাইল বড়", "<div class='card'><h2>ছবিটি ৫ MB-এর বেশি। ছোট ছবি দিন।</h2></div>"), 413
+
+
+# Run initialization when imported by Render/Gunicorn as well.
 init_db()
 bootstrap_admin()
 
-   if__name__ == "__main__":
+if __name__ == "__main__":
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "5000")),
