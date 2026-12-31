@@ -479,11 +479,11 @@ def shop():
     {% else %}<p>এখন কোনো পণ্য উপলব্ধ নেই।</p>{% endfor %}
     </div>
     """, products=products)
-
-
-@app.route("/order/<int:product_id>", methods=["GET", "POST"])
+    @app.route("/order/<int:product_id>", methods=["GET", "POST"])
 @login_required
-def order(product_id):
+def order
+
+(product_id):
     with db() as c:
         product = c.execute(
             "SELECT * FROM products WHERE id=? AND active=1",
