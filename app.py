@@ -52,7 +52,17 @@ def init_db():
             referrer_id INTEGER REFERENCES members(id),
             is_admin INTEGER DEFAULT 0,
             active INTEGER DEFAULT 1,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP 
+            CREATE TABLE IF NOT EXISTS commission_entries(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL REFERENCES orders(id),
+            member_id INTEGER REFERENCES members(id),
+            commission_key TEXT NOT NULL,
+            generation INTEGER,
+            amount REAL NOT NULL,
+            status TEXT DEFAULT 'approved',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(order_id, commission_key)
         );
 
         CREATE TABLE IF NOT EXISTS products(
@@ -63,7 +73,9 @@ def init_db():
             cost REAL NOT NULL DEFAULT 0,
             stock INTEGER NOT NULL DEFAULT 0,
             active INTEGER DEFAULT 1,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP 
+            
+        
         );
 
         CREATE TABLE IF NOT EXISTS orders(
@@ -93,7 +105,18 @@ def init_db():
             title TEXT NOT NULL,
             amount REAL NOT NULL CHECK(amount >= 0),
             note TEXT DEFAULT '',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP 
+            
+        # Preserve old first-generation commission records.
+        c.execute("""
+            INSERT OR IGNORE INTO commission_entries
+            (order_id, member_id, commission_key,
+             generation, amount, status)
+            SELECT order_id, member_id, 'generation_1',
+                   1, amount, status
+            FROM commissions
+        """)
+
         );
         """)
         # Safe, additive migrations: existing member/order data is preserved.
