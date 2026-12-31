@@ -680,7 +680,7 @@ def init_db_command():
 init_db()
 bootstrap_admin()
 
-   if __name__ == "__main__":
+   if__name__ == "__main__":
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "5000")),
