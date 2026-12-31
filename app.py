@@ -104,7 +104,7 @@ def init_db():
 
 
 def bootstrap_admin():
-    """Make the configured registered phone the site administrator."""
+    """Make the configured, already-registered phone the single site administrator."""
     phone = ADMIN_PHONE.strip()
     if len(phone) != 11 or not phone.startswith("01") or not phone.isdigit():
         return
@@ -319,6 +319,17 @@ def register():
                          generate_password_hash(pin),
                          sponsor["id"] if sponsor else None)
                     )
+                    # If the configured admin registers after first deployment,
+                    # promote that account once no admin exists yet.
+                    if phone == ADMIN_PHONE.strip():
+                        has_admin = c.execute(
+                            "SELECT 1 FROM members WHERE is_admin=1 LIMIT 1"
+                        ).fetchone()
+                        if not has_admin:
+                            c.execute(
+                                "UPDATE members SET is_admin=1 WHERE id=?",
+                                (cur.lastrowid,)
+                            )
                     session.clear()
                     session["member_id"] = cur.lastrowid
                     flash("নিবন্ধন সফল হয়েছে। আপনার KR ID ড্যাশবোর্ডে পাবেন।", "ok")
@@ -353,7 +364,7 @@ def login():
         if member and check_password_hash(member["pin_hash"], pin):
             session.clear()
             session["member_id"] = member["id"]
-            return redirect(url_for("dashboard"))
+            return redirect(url_for("admin" if member["is_admin"] else "dashboard"))
         flash("মোবাইল নম্বর অথবা PIN সঠিক নয়।", "error")
 
     return page("লগইন", """
@@ -834,9 +845,12 @@ def upload_too_large(_error):
     return page("ফাইল বড়", "<div class='card'><h2>ছবিটি ৫ MB-এর বেশি। ছোট ছবি দিন।</h2></div>"), 413
 
 
-# Run initialization when imported by Render/Gunicorn as well.
+# Render/Gunicorn imports this module instead of running it as __main__.
+# Initialize the existing database and promote the configured admin on import.
+# init_db() only creates missing tables/adds the image column; it does not erase data.
 init_db()
 bootstrap_admin()
+
 
 if __name__ == "__main__":
     app.run(
