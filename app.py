@@ -33,12 +33,12 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 
 
+
 def db():
     c = sqlite3.connect(DB_PATH)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     return c
-
 
 def init_db():
     with db() as c:
