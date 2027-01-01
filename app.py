@@ -16,6 +16,7 @@ UPLOAD_DIR = os.path.join(APP_DIR, "uploads")
 PRIVATE_UPLOAD_DIR = os.path.join(APP_DIR, "private_uploads")
 os.makedirs(PRIVATE_UPLOAD_DIR, exist_ok=True)
 ADMIN_PHONE = os.environ.get("KR_ADMIN_PHONE", "01636078308").strip()
+OWNER_PHONE = os.environ.get("KR_OWNER_PHONE", "").strip()
 ALLOWED_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif"}
 
 app = Flask(__name__)
@@ -104,6 +105,15 @@ def init_db():
             setting_key TEXT PRIMARY KEY,
             setting_value TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS notifications(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, member_id INTEGER NOT NULL REFERENCES members(id),
+            title TEXT NOT NULL, message TEXT NOT NULL, is_read INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS admin_audit(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER, action TEXT NOT NULL,
+            details TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
         """)
         c.executescript("""
         CREATE TABLE IF NOT EXISTS rank_applications(
@@ -125,6 +135,7 @@ def init_db():
                 "is_admin": "INTEGER NOT NULL DEFAULT 0",
                 "active": "INTEGER NOT NULL DEFAULT 1",
                 "rank": "TEXT NOT NULL DEFAULT ''",
+                "profile_image": "TEXT NOT NULL DEFAULT ''",
             },
             "products": {
                 "active": "INTEGER NOT NULL DEFAULT 1",
@@ -138,6 +149,9 @@ def init_db():
                 "payment_method": "TEXT NOT NULL DEFAULT 'cod'",
                 "payment_number": "TEXT DEFAULT ''",
                 "payment_txn": "TEXT DEFAULT ''",
+                "delivery_charge": "REAL NOT NULL DEFAULT 0",
+                "courier_name": "TEXT NOT NULL DEFAULT ''",
+                "courier_tracking": "TEXT NOT NULL DEFAULT ''",
             },
         }
         for table, columns in migrations.items():
@@ -165,8 +179,11 @@ def bootstrap_admin():
             "SELECT id FROM members WHERE phone=? AND active=1", (phone,)
         ).fetchone()
         if member:
-            c.execute("UPDATE members SET is_admin=0")
             c.execute("UPDATE members SET is_admin=1 WHERE id=?", (member["id"],))
+        if OWNER_PHONE and len(OWNER_PHONE) == 11 and OWNER_PHONE.startswith("01") and OWNER_PHONE.isdigit():
+            owner = c.execute("SELECT id FROM members WHERE phone=? AND active=1", (OWNER_PHONE,)).fetchone()
+            if owner:
+                c.execute("UPDATE members SET is_admin=1 WHERE id=?", (owner["id"],))
 
 
 def get_setting(conn, key, default=""):
@@ -202,6 +219,40 @@ def admin_required(fn):
             abort(403)
         return fn(*args, **kwargs)
     return wrapped
+
+
+def owner_required(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        member = current_member()
+        if not member or not OWNER_PHONE or member["phone"] != OWNER_PHONE:
+            abort(403)
+        return fn(*args, **kwargs)
+    return wrapped
+
+
+def audit(conn, action, details=""):
+    actor = current_member()
+    conn.execute("INSERT INTO admin_audit(actor_id,action,details) VALUES(?,?,?)",
+                 (actor["id"] if actor else None, action, details[:500]))
+
+
+def notify_member(conn, member_id, title, message):
+    if member_id:
+        conn.execute("INSERT INTO notifications(member_id,title,message) VALUES(?,?,?)",
+                      (member_id, title[:120], message[:1000]))
+
+
+def save_profile_image(file):
+    if not file or not file.filename:
+        return ""
+    filename = secure_filename(file.filename)
+    if "." not in filename or filename.rsplit(".", 1)[1].lower() not in {"png", "jpg", "jpeg", "webp"}:
+        raise ValueError("শুধু JPG, PNG বা WEBP ছবি দিন।")
+    ext = filename.rsplit(".", 1)[1].lower()
+    stored = "profile_" + secrets.token_hex(16) + "." + ext
+    file.save(os.path.join(UPLOAD_DIR, stored))
+    return stored
 
 
 def new_kr_id(conn):
@@ -246,12 +297,22 @@ def calculate_order_commissions(conn, order_row):
             if not aid or aid in visited: break
             visited.add(aid); ancestors.append(aid); current=aid
         if ancestors:
+            # Admin-configurable maximum referral depth (1-20). Generation 1
+            # keeps its 5%; the 10% pool for generations 2..N is shared only
+            # among available ancestors. Any unallocated share stays with company.
+            try:
+                max_generations = int(get_setting(conn, "commission_generation_count", "10"))
+            except (TypeError, ValueError):
+                max_generations = 10
+            max_generations = max(1, min(20, max_generations))
+            ancestors = ancestors[:max_generations]
             conn.execute("INSERT INTO commission_entries(order_id,member_id,commission_key,generation,amount,status) VALUES(?,?,?,1,?,'approved')",
                          (oid, ancestors[0], "generation_1_5_percent", round(profit*0.05,2)))
-            share=0.10/9
-            for gen, aid in enumerate(ancestors[1:], start=2):
-                conn.execute("INSERT INTO commission_entries(order_id,member_id,commission_key,generation,amount,status) VALUES(?,?,?,?,?,'approved')",
-                             (oid, aid, f"generation_{gen}_share", gen, round(profit*share,2)))
+            if max_generations > 1 and len(ancestors) > 1:
+                share=0.10/(max_generations-1)
+                for gen, aid in enumerate(ancestors[1:], start=2):
+                    conn.execute("INSERT INTO commission_entries(order_id,member_id,commission_key,generation,amount,status) VALUES(?,?,?,?,?,'approved')",
+                                 (oid, aid, f"generation_{gen}_share", gen, round(profit*share,2)))
     # Eligible rank holders on the buyer's upline; all rates are proportionally
     # scaled if their sum exceeds the fixed 4.6% rank pool.
     eligible=[]; current=buyer_id; visited=set()
@@ -315,6 +376,7 @@ def reverse_order_commissions(conn, order_id):
 BASE = """
 <!doctype html><html lang="bn"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="google-site-verification" content="j4D5qpLoVbPHF2hOi_1yCubN3BIZmxoL1K4l9ykhLJk" />
 <title>{{ title }} | KR E-COMMERCE</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f4f7f5;color:#17251d;font-family:system-ui,'Noto Sans Bengali',sans-serif}
@@ -331,7 +393,7 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}td,th{pa
 @media(max-width:600px){header{display:block}header nav{margin-top:10px}td,th{padding:6px;font-size:12px}}
 </style></head><body><header><div><b>KR E-COMMERCE</b><div class="muted" style="color:#cce4d5">কেনাকাটা করুন • বিক্রি করুন • এগিয়ে যান</div></div>
 <nav><a href="{{ url_for('home') }}">হোম</a><a href="{{ url_for('shop') }}">দোকান</a>
-{% if member %}<a href="{{ url_for('dashboard') }}">ড্যাশবোর্ড</a>{% if member['is_admin'] %}<a href="{{ url_for('admin') }}">অ্যাডমিন</a>{% endif %}<a href="{{ url_for('logout') }}">লগআউট</a>
+{% if member %}<a href="{{ url_for('dashboard') }}">ড্যাশবোর্ড</a>{% if member['is_admin'] %}<a href="{{ url_for('admin') }}">অ্যাডমিন</a>{% endif %}{% if owner_phone and member['phone']==owner_phone %}<a href="{{ url_for('owner_dashboard') }}">মালিক</a>{% endif %}<a href="{{ url_for('logout') }}">লগআউট</a>
 {% else %}<a href="{{ url_for('register') }}">নিবন্ধন</a><a href="{{ url_for('login') }}">লগইন</a>{% endif %}</nav></header>
 <main class="wrap">{% for cat,msg in get_flashed_messages(with_categories=true) %}<div class="notice {{ 'error' if cat=='error' else 'ok' }}">{{ msg }}</div>{% endfor %}{{ body|safe }}</main>
 <footer>© KR E-COMMERCE</footer></body></html>
@@ -341,7 +403,7 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}td,th{pa
 def page(title, body, **ctx):
     return render_template_string(
         BASE, title=title, body=render_template_string(body, **ctx),
-        member=current_member()
+        member=current_member(), owner_phone=OWNER_PHONE
     )
 
 
@@ -356,8 +418,12 @@ def home():
         products = c.execute(
             "SELECT * FROM products WHERE active=1 ORDER BY id DESC LIMIT 6"
         ).fetchall()
+        headline = get_setting(c, "home_headline", "স্বাগতম KR E-COMMERCE-এ")
+        ad_text = get_setting(c, "home_ad_text", "")
+        ad_link = get_setting(c, "home_ad_link", "")
     return page("হোম", """
-    <section class="card"><h1>স্বাগতম KR E-COMMERCE-এ</h1>
+    {% if ad_text %}<section class="card" style="border:2px solid #d7a63c;text-align:center"><b>বিজ্ঞাপন</b><p>{{ ad_text }}</p>{% if ad_link %}<a class="btn" href="{{ ad_link }}" target="_blank" rel="noopener">বিস্তারিত</a>{% endif %}</section>{% endif %}
+    <section class="card"><h1>{{ headline }}</h1>
     <p>বিশ্বস্ত অনলাইন কেনাকাটা, সদস্য ড্যাশবোর্ড ও রেফারেল সুবিধা—এক প্ল্যাটফর্মে।</p>
     <a class="btn" href="{{ url_for('shop') }}">পণ্য দেখুন</a>
     <a class="btn secondary" href="{{ url_for('register') }}">সদস্য হোন</a></section>
@@ -366,7 +432,7 @@ def home():
     <h3>{{ p.name }}</h3><p>{{ p.description }}</p><div class="price">৳{{ '%.2f'|format(p.price) }}</div>
     <a class="btn" href="{{ url_for('order',product_id=p.id) }}">অর্ডার করুন</a></div>
     {% else %}<p class="muted">এখনো পণ্য যোগ করা হয়নি।</p>{% endfor %}</div>
-    """, products=products)
+    """, products=products, headline=headline, ad_text=ad_text, ad_link=ad_link)
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -455,9 +521,13 @@ def dashboard():
             SELECT COALESCE(SUM(amount),0) n FROM commission_entries
             WHERE member_id=? AND status='approved'
         """, (member["id"],)).fetchone()["n"]
+        notifications = c.execute("SELECT * FROM notifications WHERE member_id=? ORDER BY id DESC LIMIT 30", (member["id"],)).fetchall()
     link = request.url_root.rstrip("/") + url_for("register") + "?ref=" + member["kr_id"]
     return page("ড্যাশবোর্ড", """
-    <h1>স্বাগতম, {{ member.name }}</h1><div class="grid">
+    <h1>স্বাগতম, {{ member.name }}</h1>
+    <div class="card"><h2>প্রোফাইল ছবি</h2>{% if member.profile_image %}<img src="{{ url_for('uploaded_file',filename=member.profile_image) }}" style="width:90px;height:90px;border-radius:50%;object-fit:cover">{% endif %}<form method="post" enctype="multipart/form-data" action="{{ url_for('profile_update') }}"><input type="file" name="profile_image" accept="image/png,image/jpeg,image/webp" required><button>ছবি আপলোড করুন</button></form></div>
+    <div class="card"><h2>নোটিফিকেশন</h2>{% for n in notifications %}<p><b>{{ n.title }}</b> — {{ n.message }} <span class="muted">{{ n.created_at }}</span></p>{% else %}<p>নতুন নোটিফিকেশন নেই।</p>{% endfor %}</div>
+    <div class="grid">
     <div class="card"><div class="muted">আপনার KR ID</div><h2>{{ member.kr_id }}</h2></div>
     <div class="card"><div class="muted">রেফারেল সদস্য</div><h2>{{ refs }}</h2></div>
     <div class="card"><div class="muted">মোট অনুমোদিত কমিশন</div><h2>৳{{ '%.2f'|format(commission) }}</h2></div></div>
@@ -471,7 +541,7 @@ def dashboard():
     <div class="card"><h2>আমার অর্ডার</h2><table><tr><th>অর্ডার</th><th>মোট</th><th>অবস্থা</th><th>তারিখ</th></tr>
     {% for o in orders %}<tr><td>#{{ o.id }}</td><td>৳{{ '%.2f'|format(o.unit_price*o.quantity) }}</td><td>{{ o.status }}</td><td>{{ o.created_at }}</td></tr>
     {% else %}<tr><td colspan="4">কোনো অর্ডার নেই।</td></tr>{% endfor %}</table></div>
-    """, member=member, refs=refs, referred=referred, orders=orders, commission=commission, link=link)
+    """, member=member, refs=refs, referred=referred, orders=orders, commission=commission, link=link, notifications=notifications)
 
 
 @app.route("/shop")
@@ -496,6 +566,7 @@ def order(product_id):
             "bkash": get_setting(c, "company_bkash"),
             "nagad": get_setting(c, "company_nagad"),
         }
+        delivery_charge = float(get_setting(c, "delivery_charge", "0") or 0)
     if not product:
         abort(404)
     if request.method == "POST":
@@ -528,16 +599,18 @@ def order(product_id):
                 else:
                     cur = c.execute("""
                         INSERT INTO orders(member_id,product_id,quantity,unit_price,unit_cost,
-                        customer_name,customer_phone,address,payment_method,payment_number,payment_txn)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                        customer_name,customer_phone,address,payment_method,payment_number,payment_txn,delivery_charge)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                     """, (member["id"] if member else None, product_id, quantity,
-                          product["price"], product["cost"], customer_name, phone, address, payment_method, payment_number, payment_txn))
+                          product["price"], product["cost"], customer_name, phone, address, payment_method, payment_number, payment_txn, delivery_charge))
                     order_id = cur.lastrowid
+                    if member:
+                        notify_member(c, member["id"], "অর্ডার গ্রহণ করা হয়েছে", f"আপনার অর্ডার #{order_id} গ্রহণ করা হয়েছে। অ্যাডমিন নিশ্চিত করবেন।")
                     flash(f"অর্ডার #{order_id} গ্রহণ করা হয়েছে। অ্যাডমিন নিশ্চিত করবেন।", "ok")
                     return redirect(url_for("dashboard") if member else url_for("home"))
     return page("অর্ডার", """
     <div class="card">{% if product.image %}<img src="{{ url_for('uploaded_file',filename=product.image) }}" style="width:100%;max-height:280px;object-fit:contain">{% endif %}
-    <h1>{{ product.name }}</h1><p>{{ product.description }}</p><p class="price">৳{{ '%.2f'|format(product.price) }}</p>
+    <h1>{{ product.name }}</h1><p>{{ product.description }}</p><p class="price">পণ্যের মূল্য: ৳{{ '%.2f'|format(product.price) }}</p><p>ডেলিভারি চার্জ: ৳{{ '%.2f'|format(delivery_charge) }} | মোট: ৳{{ '%.2f'|format(product.price+delivery_charge) }}</p>
     <form method="post"><label>পরিমাণ</label><input name="quantity" type="number" min="1" max="{{ product.stock }}" value="1" required>
     <label>গ্রাহকের নাম</label><input name="customer_name" required><label>মোবাইল নম্বর</label>
     <input name="phone" inputmode="numeric" pattern="01[0-9]{9}" required><label>সম্পূর্ণ ঠিকানা</label>
@@ -549,7 +622,7 @@ def order(product_id):
     <label>যে নম্বর থেকে টাকা পাঠিয়েছেন</label><input name="payment_number" inputmode="numeric">
     <label>ট্রানজেকশন আইডি (অনলাইন পেমেন্ট হলে)</label><input name="payment_txn">
     <button>অর্ডার নিশ্চিত করুন</button></form></div>
-    """, product=product, payment_numbers=payment_numbers)
+    """, product=product, payment_numbers=payment_numbers, delivery_charge=delivery_charge)
 
 
 def save_private_nid(file):
@@ -635,6 +708,53 @@ def review_withdrawal(wid,decision):
     flash("উত্তোলনের আবেদন আপডেট হয়েছে।","ok"); return redirect(url_for("admin"))
 
 
+@app.route("/profile/update", methods=["POST"])
+@login_required
+def profile_update():
+    try:
+        image = save_profile_image(request.files.get("profile_image"))
+        if not image:
+            raise ValueError
+        with db() as c:
+            c.execute("UPDATE members SET profile_image=? WHERE id=?", (image, current_member()["id"]))
+        flash("প্রোফাইল ছবি আপলোড হয়েছে।", "ok")
+    except ValueError as exc:
+        flash(str(exc) or "সঠিক ছবি নির্বাচন করুন।", "error")
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/admin/site-settings", methods=["GET", "POST"])
+@admin_required
+def site_settings():
+    with db() as c:
+        if request.method == "POST":
+            headline = request.form.get("home_headline", "").strip()[:180]
+            ad_text = request.form.get("home_ad_text", "").strip()[:500]
+            ad_link = request.form.get("home_ad_link", "").strip()[:500]
+            try:
+                charge = float(request.form.get("delivery_charge", "0"))
+                if charge < 0: raise ValueError
+                for key, value in (("home_headline",headline),("home_ad_text",ad_text),("home_ad_link",ad_link),("delivery_charge",str(charge))):
+                    c.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (key,value))
+                audit(c, "site_settings_update", "Homepage advertisement/headline/delivery charge updated")
+                flash("হোমপেজ ও ডেলিভারি চার্জ সংরক্ষণ হয়েছে।", "ok")
+                return redirect(url_for("site_settings"))
+            except ValueError:
+                flash("ডেলিভারি চার্জ সঠিকভাবে দিন।", "error")
+        vals = {k:get_setting(c,k, d) for k,d in (("home_headline","স্বাগতম KR E-COMMERCE-এ"),("home_ad_text",""),("home_ad_link",""),("delivery_charge","0"))}
+    return page("ওয়েবসাইট সেটিংস", """<div class="card"><h1>হোমপেজ ও ডেলিভারি সেটিংস</h1><form method="post"><label>হেডলাইন</label><input name="home_headline" value="{{ v.home_headline }}"><label>বিজ্ঞাপনের লেখা</label><textarea name="home_ad_text">{{ v.home_ad_text }}</textarea><label>বিজ্ঞাপনের লিংক (ঐচ্ছিক)</label><input name="home_ad_link" value="{{ v.home_ad_link }}"><label>ডেলিভারি চার্জ (৳)</label><input type="number" min="0" step="0.01" name="delivery_charge" value="{{ v.delivery_charge }}"><button>সংরক্ষণ</button></form></div>""", v=vals)
+
+
+@app.route("/owner")
+@login_required
+@owner_required
+def owner_dashboard():
+    with db() as c:
+        logs = c.execute("SELECT a.*,m.name,m.phone FROM admin_audit a LEFT JOIN members m ON m.id=a.actor_id ORDER BY a.id DESC LIMIT 200").fetchall()
+        admins = c.execute("SELECT kr_id,name,phone,active FROM members WHERE is_admin=1 ORDER BY id").fetchall()
+    return page("মালিক ড্যাশবোর্ড", """<h1>কোম্পানি মালিক ড্যাশবোর্ড</h1><div class="card"><h2>অ্যাডমিন তালিকা</h2>{% for a in admins %}<p>{{ a.name }} — {{ a.phone }} — {{ 'সক্রিয়' if a.active else 'বন্ধ' }}</p>{% endfor %}</div><div class="card"><h2>অ্যাডমিন কার্যক্রমের হিসাব</h2><table><tr><th>সময়</th><th>অ্যাডমিন</th><th>কাজ</th><th>বিস্তারিত</th></tr>{% for x in logs %}<tr><td>{{ x.created_at }}</td><td>{{ x.name or 'System' }} {{ x.phone or '' }}</td><td>{{ x.action }}</td><td>{{ x.details }}</td></tr>{% else %}<tr><td colspan="4">এখনো কোনো লগ নেই।</td></tr>{% endfor %}</table></div>""", admins=admins, logs=logs)
+
+
 @app.route("/admin")
 @admin_required
 def admin():
@@ -669,7 +789,10 @@ def admin():
         """).fetchone()["n"]
     return page("অ্যাডমিন", """
     <h1>অ্যাডমিন প্যানেল</h1>
+    <div class="card"><h2>ওয়েবসাইট সেটিংস</h2><p>হোমপেজ বিজ্ঞাপন, হেডলাইন ও ডেলিভারি চার্জ পরিবর্তন করুন।</p><a class="btn" href="{{ url_for('site_settings') }}">সেটিংস খুলুন</a></div>
+    {% if owner_mode %}<div class="card"><a class="btn" href="{{ url_for('owner_dashboard') }}">মালিক ড্যাশবোর্ড ও অ্যাডমিন লগ</a></div>{% endif %}
     <div class="card"><h2>পেমেন্ট নম্বর সেটিংস</h2><p>কোম্পানির বিকাশ ও নগদ নম্বর পরে এখানে যোগ বা পরিবর্তন করুন।</p><a class="btn" href="{{ url_for('payment_settings') }}">নম্বর সেট করুন</a></div>
+    <div class="card"><h2>জেনারেশন কমিশন সেটিংস</h2><p>কত নম্বর জেনারেশন পর্যন্ত কমিশন যাবে তা নির্ধারণ করুন।</p><a class="btn" href="{{ url_for('commission_settings') }}">জেনারেশন সংখ্যা পরিবর্তন</a></div>
     <div class="card"><h2>নতুন অর্ডার: {{ pending_count }}টি</h2></div>
     <div class="grid">
     <div class="card"><div class="muted">ডেলিভারি সম্পন্ন বিক্রি</div><h2>৳{{ '%.2f'|format(totals.sales) }}</h2></div>
@@ -690,13 +813,14 @@ def admin():
     <form method="post" action="{{ url_for('toggle_product',pid=p.id) }}"><button class="secondary">{{ 'বন্ধ' if p.active else 'চালু' }}</button></form>
     <a class="btn secondary" href="{{ url_for('edit_product',pid=p.id) }}">এডিট</a>
     <form method="post" action="{{ url_for('delete_product',pid=p.id) }}"><button class="danger">ডিলিট</button></form></td></tr>{% endfor %}</table></div>
-    <div class="card"><h2>অর্ডার পরিচালনা</h2><table><tr><th>#</th><th>গ্রাহক</th><th>পণ্য</th><th>মোট</th><th>অবস্থা</th><th>পরিবর্তন</th></tr>
+    <div class="card"><h2>অর্ডার পরিচালনা</h2><table><tr><th>#</th><th>গ্রাহক</th><th>পণ্য</th><th>মোট</th><th>কুরিয়ার/ট্র্যাকিং</th><th>অবস্থা</th><th>পরিবর্তন</th></tr>
     {% for o in orders %}<tr><td>{{ o.id }}</td><td>{{ o.customer_name }}<br>{{ o.customer_phone }}<br>{{ o.address }}<br>পেমেন্ট: {{ o.payment_method }} {{ o.payment_number or '' }} {{ o.payment_txn or '' }}<br>সদস্য: {{ o.member_name or 'অতিথি' }}</td>
-    <td>{{ o.product_name }} × {{ o.quantity }}</td><td>৳{{ '%.2f'|format(o.unit_price*o.quantity) }}</td><td>{{ o.status }}</td><td>
-    <form method="post" action="{{ url_for('set_order',oid=o.id) }}"><select name="status">{% for s in ['pending','confirmed','shipped','delivered','cancelled','returned'] %}
+    <td>{{ o.product_name }} × {{ o.quantity }}</td><td>৳{{ '%.2f'|format(o.unit_price*o.quantity+(o.delivery_charge or 0)) }}</td><td>{{ o.courier_name or 'নির্বাচিত নয়' }}<br>{{ o.courier_tracking or '' }}</td><td>{{ o.status }}</td><td>
+    <form method="post" action="{{ url_for('set_order',oid=o.id) }}"><select name="courier_name"><option value="">কুরিয়ার নির্বাচন</option>{% for cr in ['Steadfast','Pathao Courier','RedX'] %}<option value="{{ cr }}" {{ 'selected' if o.courier_name==cr else '' }}>{{ cr }}</option>{% endfor %}</select><input name="courier_tracking" placeholder="ট্র্যাকিং নম্বর" value="{{ o.courier_tracking or '' }}"><select name="status">{% for s in ['pending','confirmed','shipped','delivered','cancelled','returned'] %}
     <option value="{{ s }}" {{ 'selected' if o.status==s else '' }}>{{ s }}</option>{% endfor %}</select><button>সেভ</button></form></td></tr>{% endfor %}</table></div>
-    <div class="card"><h2>সদস্য তালিকা</h2><table><tr><th>KR ID</th><th>নাম</th><th>মোবাইল</th><th>রেফারার</th><th>পদবি</th><th>অবস্থা</th><th>অ্যাকশন</th></tr>
+    <div class="card"><h2>সদস্য তালিকা</h2><table><tr><th>KR ID</th><th>নাম</th><th>মোবাইল</th><th>রেফারার</th><th>পদবি</th><th>অবস্থা</th><th>অ্যাকাউন্ট সহায়তা</th></tr>
     {% for m in members %}<tr><td>{{ m.kr_id }}</td><td>{{ m.name }}</td><td>{{ m.phone }}</td><td>{{ m.ref_code or '—' }}</td><td>{{ m.rank or '—' }}</td><td>{{ 'সক্রিয়' if m.active else 'বন্ধ' }}</td><td>
+    <form method="post" action="{{ url_for('member_support',mid=m.id) }}"><input name="name" value="{{ m.name }}" required><input name="phone" value="{{ m.phone }}" pattern="01[0-9]{9}" maxlength="11" required><input name="new_pin" type="password" minlength="6" placeholder="নতুন PIN (ঐচ্ছিক)"><button class="secondary">তথ্য/PIN আপডেট</button></form>
     {% if not m.is_admin %}<form method="post" action="{{ url_for('toggle_member',mid=m.id) }}"><button class="secondary">{{ 'বন্ধ' if m.active else 'চালু' }}</button></form>{% else %}অ্যাডমিন{% endif %}</td></tr>{% endfor %}</table></div>
     <div class="card"><h2>কোম্পানির অতিরিক্ত খরচ</h2><form method="post" action="{{ url_for('add_expense') }}">
     <label>খরচের নাম</label><input name="title" required><label>টাকার পরিমাণ</label><input name="amount" type="number" min="0.01" step="0.01" required>
@@ -710,7 +834,35 @@ def admin():
     {% else %}<tr><td colspan="6">এখনো কমিশন নেই।</td></tr>{% endfor %}</table></div>
     """, members=members, orders=orders, products=products, pending_count=pending_count,
     totals=totals, expense_total=expense_total, expense_rows=expense_rows,
-    commission_rows=commission_rows, commission_total=commission_total, rank_apps=rank_apps, withdrawal_rows=withdrawal_rows)
+    commission_rows=commission_rows, commission_total=commission_total, rank_apps=rank_apps, withdrawal_rows=withdrawal_rows, owner_mode=bool(OWNER_PHONE and current_member()["phone"] == OWNER_PHONE))
+
+
+@app.route("/admin/commission-settings", methods=["GET", "POST"])
+@admin_required
+def commission_settings():
+    with db() as c:
+        if request.method == "POST":
+            raw = request.form.get("generation_count", "10").strip()
+            try:
+                count = int(raw)
+            except ValueError:
+                count = 0
+            if not 1 <= count <= 20:
+                flash("জেনারেশন সংখ্যা ১ থেকে ২০-এর মধ্যে দিন।", "error")
+            else:
+                c.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('commission_generation_count',?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (str(count),))
+                audit(c, "commission_generation_count_updated", f"সর্বোচ্চ জেনারেশন {count} করা হয়েছে")
+                flash(f"এখন থেকে নতুন অর্ডারের কমিশন সর্বোচ্চ {count} জেনারেশন পর্যন্ত হিসাব হবে।", "ok")
+                return redirect(url_for("commission_settings"))
+        current_count = get_setting(c, "commission_generation_count", "10")
+    return page("জেনারেশন কমিশন সেটিংস", """
+    <div class="card"><h1>জেনারেশন কমিশন সেটিংস</h1>
+    <p>১ থেকে ২০ পর্যন্ত নির্বাচন করতে পারবেন। প্রথম জেনারেশনের ৫% অপরিবর্তিত থাকবে। ২য় থেকে নির্বাচিত শেষ জেনারেশন পর্যন্ত মোট ১০% সমান ভাগে বণ্টন হবে। কোনো জেনারেশন না থাকলে অবণ্টিত টাকা কোম্পানির কাছেই থাকবে।</p>
+    <p><b>গুরুত্বপূর্ণ:</b> এই পরিবর্তন শুধু সেটিংস সংরক্ষণের পর সম্পন্ন হওয়া নতুন কমিশন হিসাবের ক্ষেত্রে কার্যকর হবে; আগের অর্ডারের কমিশন রেকর্ড বদলাবে না।</p>
+    <form method="post"><label>সর্বোচ্চ কত নম্বর জেনারেশন কমিশন পাবে?</label>
+    <input name="generation_count" type="number" min="1" max="20" step="1" value="{{ current_count }}" required>
+    <button>সেটিংস সংরক্ষণ করুন</button> <a class="btn secondary" href="{{ url_for('admin') }}">অ্যাডমিনে ফিরুন</a></form></div>
+    """, current_count=current_count)
 
 
 @app.route("/admin/payment-settings", methods=["GET", "POST"])
@@ -758,6 +910,7 @@ def add_product():
                 INSERT INTO products(name,description,price,cost,stock,image)
                 VALUES(?,?,?,?,?,?)
             """, (name, description, price, cost, stock, image))
+        with db() as c: audit(c, "product_add", f"Product added: {name}")
         flash("পণ্য যোগ হয়েছে।", "ok")
     except (ValueError, KeyError):
         flash("পণ্যের তথ্য বা ছবির ধরন সঠিক নয়।", "error")
@@ -833,11 +986,38 @@ def toggle_product(pid):
     return redirect(url_for("admin"))
 
 
+@app.route("/admin/member/<int:mid>/support", methods=["POST"])
+@admin_required
+def member_support(mid):
+    name = request.form.get("name", "").strip()
+    phone = request.form.get("phone", "").strip()
+    new_pin = request.form.get("new_pin", "")
+    if not name or len(phone) != 11 or not phone.startswith("01") or not phone.isdigit() or (new_pin and len(new_pin) < 6):
+        flash("সদস্যের নাম/মোবাইল বা নতুন PIN সঠিক নয়।", "error")
+        return redirect(url_for("admin"))
+    with db() as c:
+        exists = c.execute("SELECT id FROM members WHERE phone=? AND id<>?", (phone,mid)).fetchone()
+        if exists:
+            flash("এই মোবাইল নম্বর অন্য সদস্য ব্যবহার করছেন।", "error")
+            return redirect(url_for("admin"))
+        if new_pin:
+            c.execute("UPDATE members SET name=?,phone=?,pin_hash=? WHERE id=?", (name,phone,generate_password_hash(new_pin),mid))
+            detail = f"Member #{mid} profile updated and PIN reset"
+        else:
+            c.execute("UPDATE members SET name=?,phone=? WHERE id=?", (name,phone,mid))
+            detail = f"Member #{mid} profile updated"
+        audit(c, "member_support", detail)
+        notify_member(c, mid, "অ্যাকাউন্ট তথ্য আপডেট", "আপনার অ্যাকাউন্টের তথ্য অ্যাডমিন আপডেট করেছেন।")
+    flash("সদস্যের অ্যাকাউন্ট তথ্য আপডেট হয়েছে।", "ok")
+    return redirect(url_for("admin"))
+
+
 @app.route("/admin/member/<int:mid>/toggle", methods=["POST"])
 @admin_required
 def toggle_member(mid):
     with db() as c:
         c.execute("UPDATE members SET active=1-active WHERE id=? AND is_admin=0", (mid,))
+        audit(c, "member_toggle", f"Member #{mid} active status changed")
     return redirect(url_for("admin"))
 
 
@@ -852,6 +1032,7 @@ def add_expense():
             raise ValueError
         with db() as c:
             c.execute("INSERT INTO expenses(title,amount,note) VALUES(?,?,?)", (title, amount, note))
+            audit(c, "expense_add", f"{title}: {amount}")
         flash("খরচের হিসাব যোগ হয়েছে।", "ok")
     except ValueError:
         flash("খরচের তথ্য সঠিকভাবে দিন।", "error")
@@ -870,6 +1051,10 @@ def set_order(oid):
         if not order_row:
             abort(404)
         old_status = order_row["status"]
+        courier_name = request.form.get("courier_name", "").strip()
+        courier_tracking = request.form.get("courier_tracking", "").strip()
+        if courier_name not in {"", "Steadfast", "Pathao Courier", "RedX"}:
+            abort(400)
         was_cancelled = old_status in ("cancelled", "returned")
         will_cancel = status in ("cancelled", "returned")
         if will_cancel and not was_cancelled:
@@ -883,7 +1068,11 @@ def set_order(oid):
             if cur.rowcount == 0:
                 flash("স্টক পর্যাপ্ত নয়; অর্ডার পুনরায় চালু করা যায়নি।", "error")
                 return redirect(url_for("admin"))
-        c.execute("UPDATE orders SET status=? WHERE id=?", (status, oid))
+        c.execute("UPDATE orders SET status=?,courier_name=?,courier_tracking=? WHERE id=?", (status, courier_name, courier_tracking, oid))
+        if order_row["member_id"] and status != old_status:
+            labels = {"confirmed":"অর্ডার নিশ্চিত হয়েছে", "cancelled":"অর্ডার বাতিল হয়েছে", "shipped":"অর্ডার পাঠানো হয়েছে", "delivered":"অর্ডার পৌঁছে দেওয়া হয়েছে", "returned":"অর্ডার ফেরত এসেছে", "pending":"অর্ডার অপেক্ষমাণ"}
+            notify_member(c, order_row["member_id"], labels.get(status, "অর্ডার আপডেট"), f"আপনার অর্ডার #{oid}-এর অবস্থা: {status}")
+        audit(c, "order_update", f"Order #{oid}: {old_status} -> {status}; courier={courier_name}; tracking={courier_tracking}")
         if will_cancel:
             reverse_order_commissions(c, oid)
         elif status == "delivered":
