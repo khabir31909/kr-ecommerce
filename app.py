@@ -13,6 +13,8 @@ from flask import (
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("KR_DB_PATH", os.path.join(APP_DIR, "kr_ecommerce.sqlite3"))
 UPLOAD_DIR = os.path.join(APP_DIR, "uploads")
+PRIVATE_UPLOAD_DIR = os.path.join(APP_DIR, "private_uploads")
+os.makedirs(PRIVATE_UPLOAD_DIR, exist_ok=True)
 ADMIN_PHONE = os.environ.get("KR_ADMIN_PHONE", "01636078308").strip()
 ALLOWED_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif"}
 
@@ -98,12 +100,31 @@ def init_db():
             note TEXT DEFAULT '',
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS app_settings(
+            setting_key TEXT PRIMARY KEY,
+            setting_value TEXT NOT NULL DEFAULT ''
+        );
+        """)
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS rank_applications(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, member_id INTEGER NOT NULL REFERENCES members(id),
+            requested_rank TEXT NOT NULL, nid_front TEXT NOT NULL, nid_back TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', admin_note TEXT DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP, reviewed_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS withdrawals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, member_id INTEGER NOT NULL REFERENCES members(id),
+            amount REAL NOT NULL CHECK(amount>0), method TEXT NOT NULL, account_number TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', admin_note TEXT DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP, reviewed_at TEXT
+        );
         """)
         # Add missing columns without deleting existing records.
         migrations = {
             "members": {
                 "is_admin": "INTEGER NOT NULL DEFAULT 0",
                 "active": "INTEGER NOT NULL DEFAULT 1",
+                "rank": "TEXT NOT NULL DEFAULT ''",
             },
             "products": {
                 "active": "INTEGER NOT NULL DEFAULT 1",
@@ -114,6 +135,9 @@ def init_db():
             "orders": {
                 "unit_cost": "REAL NOT NULL DEFAULT 0",
                 "status": "TEXT DEFAULT 'pending'",
+                "payment_method": "TEXT NOT NULL DEFAULT 'cod'",
+                "payment_number": "TEXT DEFAULT ''",
+                "payment_txn": "TEXT DEFAULT ''",
             },
         }
         for table, columns in migrations.items():
@@ -143,6 +167,11 @@ def bootstrap_admin():
         if member:
             c.execute("UPDATE members SET is_admin=0")
             c.execute("UPDATE members SET is_admin=1 WHERE id=?", (member["id"],))
+
+
+def get_setting(conn, key, default=""):
+    row = conn.execute("SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)).fetchone()
+    return row["setting_value"] if row else default
 
 
 def current_member():
@@ -194,48 +223,84 @@ def save_product_image(file):
     return stored
 
 
+RANKS = ["Starter", "Bronze", "Silver", "Gold", "Platinum", "Diamond"]
+RANK_RATE = {"Starter": 0.010, "Bronze": 0.010, "Silver": 0.008,
+             "Gold": 0.007, "Platinum": 0.006, "Diamond": 0.005}
+
 def calculate_order_commissions(conn, order_row):
-    """Rebuild commission rows for a delivered order using the agreed profit split."""
+    """Allocate 20% referral + at most 4.6% rank rewards from net profit."""
     oid = order_row["id"]
     conn.execute("DELETE FROM commission_entries WHERE order_id=?", (oid,))
     conn.execute("UPDATE commissions SET status='reversed' WHERE order_id=?", (oid,))
-    profit = max(
-        0.0,
-        (float(order_row["unit_price"]) - float(order_row["unit_cost"]))
-        * int(order_row["quantity"])
-    )
+    profit = max(0.0, (float(order_row["unit_price"])-float(order_row["unit_cost"])) * int(order_row["quantity"]))
     if profit <= 0:
         return
     buyer_id = order_row["member_id"]
     if buyer_id:
-        buyer_amount = round(profit * 0.19, 2)
-        if buyer_amount:
-            conn.execute("""
-                INSERT INTO commission_entries
-                (order_id, member_id, commission_key, generation, amount, status)
-                VALUES(?, ?, 'buyer_19_percent', 0, ?, 'approved')
-            """, (oid, buyer_id, buyer_amount))
-        current = conn.execute(
-            "SELECT referrer_id FROM members WHERE id=?", (buyer_id,)
-        ).fetchone()
-        ancestor_id = current["referrer_id"] if current else None
-        generation = 1
-        visited = {buyer_id}
-        while ancestor_id and generation <= 10 and ancestor_id not in visited:
-            visited.add(ancestor_id)
-            amount = round(profit * 0.001, 2)
-            if amount:
-                conn.execute("""
-                    INSERT INTO commission_entries
-                    (order_id, member_id, commission_key, generation, amount, status)
-                    VALUES(?, ?, ?, ?, ?, 'approved')
-                """, (oid, ancestor_id, f"generation_{generation}", generation, amount))
-            ancestor = conn.execute(
-                "SELECT referrer_id FROM members WHERE id=?", (ancestor_id,)
-            ).fetchone()
-            ancestor_id = ancestor["referrer_id"] if ancestor else None
-            generation += 1
-    # Legacy table is retained for compatibility; new totals use commission_entries.
+        conn.execute("INSERT INTO commission_entries(order_id,member_id,commission_key,generation,amount,status) VALUES(?,?,?,0,?,'approved')",
+                     (oid, buyer_id, "buyer_5_percent", round(profit*0.05,2)))
+        ancestors=[]; current=buyer_id; visited={buyer_id}
+        for gen in range(1,11):
+            row=conn.execute("SELECT referrer_id FROM members WHERE id=?",(current,)).fetchone()
+            aid=row["referrer_id"] if row else None
+            if not aid or aid in visited: break
+            visited.add(aid); ancestors.append(aid); current=aid
+        if ancestors:
+            conn.execute("INSERT INTO commission_entries(order_id,member_id,commission_key,generation,amount,status) VALUES(?,?,?,1,?,'approved')",
+                         (oid, ancestors[0], "generation_1_5_percent", round(profit*0.05,2)))
+            share=0.10/9
+            for gen, aid in enumerate(ancestors[1:], start=2):
+                conn.execute("INSERT INTO commission_entries(order_id,member_id,commission_key,generation,amount,status) VALUES(?,?,?,?,?,'approved')",
+                             (oid, aid, f"generation_{gen}_share", gen, round(profit*share,2)))
+    # Eligible rank holders on the buyer's upline; all rates are proportionally
+    # scaled if their sum exceeds the fixed 4.6% rank pool.
+    eligible=[]; current=buyer_id; visited=set()
+    while current:
+        row=conn.execute("SELECT referrer_id FROM members WHERE id=?",(current,)).fetchone()
+        current=row["referrer_id"] if row else None
+        if not current or current in visited: break
+        visited.add(current)
+        m=conn.execute("SELECT rank FROM members WHERE id=?",(current,)).fetchone()
+        rank=m["rank"] if m else ""
+        if rank in RANK_RATE: eligible.append((current,rank,RANK_RATE[rank]))
+    total_rate=sum(x[2] for x in eligible)
+    if total_rate>0:
+        scale=min(1.0,0.046/total_rate)
+        for mid,rank,rate in eligible:
+            amount=round(profit*rate*scale,2)
+            if amount>0:
+                conn.execute("INSERT INTO commission_entries(order_id,member_id,commission_key,generation,amount,status) VALUES(?,?,?,NULL,?,'approved')",
+                             (oid,mid,"rank_"+rank.lower(),amount))
+
+
+def active_customers_in_branch(conn, root_id):
+    return conn.execute("""SELECT COUNT(DISTINCT m.id) n FROM members m
+        WHERE m.active=1 AND m.id IN (SELECT o.member_id FROM orders o WHERE o.status='delivered' AND o.member_id IS NOT NULL)
+        AND m.id IN (WITH RECURSIVE tree(id) AS (SELECT ? UNION ALL SELECT x.id FROM members x JOIN tree t ON x.referrer_id=t.id) SELECT id FROM tree)
+    """, (root_id,)).fetchone()["n"]
+
+def rank_qualification(conn, member_id):
+    branches=conn.execute("SELECT id FROM members WHERE referrer_id=? AND active=1",(member_id,)).fetchall()
+    branch_ids=[x["id"] for x in branches]
+    if len(branch_ids)<3: return ""
+    counts=[]
+    for bid in branch_ids:
+        counts.append(active_customers_in_branch(conn,bid))
+    if sum(1 for n in counts if n>=10)>=3: best="Starter"
+    else: best=""
+    # Higher ranks require 3 qualifying members of the immediately lower rank
+    # within each of three distinct direct-referral branches.
+    lower="Starter"
+    for rank in RANKS[1:]:
+        qualified_branches=0
+        for bid in branch_ids:
+            q=conn.execute("""WITH RECURSIVE tree(id) AS (SELECT ? UNION ALL SELECT m.id FROM members m JOIN tree t ON m.referrer_id=t.id)
+                SELECT COUNT(*) n FROM members WHERE id IN (SELECT id FROM tree) AND rank=? AND active=1""",(bid,lower)).fetchone()["n"]
+            if q>=3: qualified_branches+=1
+        if qualified_branches>=3: best=rank
+        else: break
+        lower=rank
+    return best
 
 
 def reverse_order_commissions(conn, order_id):
@@ -397,11 +462,12 @@ def dashboard():
     <div class="card"><div class="muted">রেফারেল সদস্য</div><h2>{{ refs }}</h2></div>
     <div class="card"><div class="muted">মোট অনুমোদিত কমিশন</div><h2>৳{{ '%.2f'|format(commission) }}</h2></div></div>
     <div class="card"><h2>আপনার রেফারেল লিংক</h2><input readonly value="{{ link }}" onclick="this.select()">
-    <p class="muted">ডেলিভারি সম্পন্ন অর্ডারের নিট লাভ থেকে ক্রেতা ১৯% এবং রেফারেল আপলাইন সর্বোচ্চ ১০ প্রজন্মে প্রত্যেকে ০.১% পাবে।</p></div>
+    <p class="muted">নিট লাভের ৫% অর্ডারকারী, ৫% প্রথম রেফারার এবং ২য়–১০ম প্রজন্মে মোট ১০% ভাগ হয়। পদবি কমিশনের সম্মিলিত সীমা ৪.৬%।</p></div>
     <div class="card"><h2>আমার রেফার করা সদস্য ({{ refs }})</h2>
     <table><tr><th>KR ID</th><th>নাম</th><th>মোবাইল</th><th>তারিখ</th><th>অবস্থা</th></tr>
     {% for r in referred %}<tr><td>{{ r.kr_id }}</td><td>{{ r.name }}</td><td>{{ r.phone }}</td><td>{{ r.created_at }}</td><td>{{ 'সক্রিয়' if r.active else 'বন্ধ' }}</td></tr>
     {% else %}<tr><td colspan="5">এখনো কেউ যোগ দেয়নি।</td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>সদস্য সুবিধা</h2><a class="btn" href="{{ url_for('rank_apply') }}">পদবির আবেদন</a> <a class="btn secondary" href="{{ url_for('withdraw') }}">কমিশন উত্তোলন</a></div>
     <div class="card"><h2>আমার অর্ডার</h2><table><tr><th>অর্ডার</th><th>মোট</th><th>অবস্থা</th><th>তারিখ</th></tr>
     {% for o in orders %}<tr><td>#{{ o.id }}</td><td>৳{{ '%.2f'|format(o.unit_price*o.quantity) }}</td><td>{{ o.status }}</td><td>{{ o.created_at }}</td></tr>
     {% else %}<tr><td colspan="4">কোনো অর্ডার নেই।</td></tr>{% endfor %}</table></div>
@@ -426,6 +492,10 @@ def shop():
 def order(product_id):
     with db() as c:
         product = c.execute("SELECT * FROM products WHERE id=? AND active=1", (product_id,)).fetchone()
+        payment_numbers = {
+            "bkash": get_setting(c, "company_bkash"),
+            "nagad": get_setting(c, "company_nagad"),
+        }
     if not product:
         abort(404)
     if request.method == "POST":
@@ -436,10 +506,16 @@ def order(product_id):
         customer_name = request.form.get("customer_name", "").strip()
         phone = request.form.get("phone", "").strip()
         address = request.form.get("address", "").strip()
+        payment_method = request.form.get("payment_method", "cod").strip()
+        payment_number = request.form.get("payment_number", "").strip()
+        payment_txn = request.form.get("payment_txn", "").strip()
+        if payment_method not in {"bkash", "nagad", "cod"}: payment_method = ""
         if quantity < 1 or quantity > product["stock"]:
             flash("স্টক অনুযায়ী সঠিক পরিমাণ দিন।", "error")
-        elif not customer_name or len(phone) != 11 or not phone.startswith("01") or not phone.isdigit() or not address:
-            flash("নাম, সঠিক ১১ সংখ্যার মোবাইল নম্বর ও ঠিকানা দিন।", "error")
+        elif not customer_name or len(phone) != 11 or not phone.startswith("01") or not phone.isdigit() or not address or not payment_method:
+            flash("নাম, মোবাইল, ঠিকানা ও পেমেন্ট পদ্ধতি সঠিকভাবে দিন।", "error")
+        elif payment_method in {"bkash", "nagad"} and (not payment_number or not payment_txn):
+            flash("বিকাশ/নগদ নম্বর এবং ট্রানজেকশন আইডি দিন।", "error")
         else:
             member = current_member()
             with db() as c:
@@ -452,10 +528,10 @@ def order(product_id):
                 else:
                     cur = c.execute("""
                         INSERT INTO orders(member_id,product_id,quantity,unit_price,unit_cost,
-                        customer_name,customer_phone,address)
-                        VALUES(?,?,?,?,?,?,?,?)
+                        customer_name,customer_phone,address,payment_method,payment_number,payment_txn)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)
                     """, (member["id"] if member else None, product_id, quantity,
-                          product["price"], product["cost"], customer_name, phone, address))
+                          product["price"], product["cost"], customer_name, phone, address, payment_method, payment_number, payment_txn))
                     order_id = cur.lastrowid
                     flash(f"অর্ডার #{order_id} গ্রহণ করা হয়েছে। অ্যাডমিন নিশ্চিত করবেন।", "ok")
                     return redirect(url_for("dashboard") if member else url_for("home"))
@@ -465,8 +541,98 @@ def order(product_id):
     <form method="post"><label>পরিমাণ</label><input name="quantity" type="number" min="1" max="{{ product.stock }}" value="1" required>
     <label>গ্রাহকের নাম</label><input name="customer_name" required><label>মোবাইল নম্বর</label>
     <input name="phone" inputmode="numeric" pattern="01[0-9]{9}" required><label>সম্পূর্ণ ঠিকানা</label>
-    <textarea name="address" required></textarea><button>অর্ডার নিশ্চিত করুন</button></form></div>
-    """, product=product)
+    <textarea name="address" required></textarea>
+    <label>পেমেন্ট পদ্ধতি</label><select name="payment_method" required><option value="cod">হোম ডেলিভারি — পণ্য পেয়ে টাকা</option><option value="bkash">বিকাশ</option><option value="nagad">নগদ</option></select>
+    <div class="notice">বিকাশ কোম্পানি নম্বর: <b>{{ payment_numbers.bkash or 'অ্যাডমিন পরে যুক্ত করবেন' }}</b><br>
+    নগদ কোম্পানি নম্বর: <b>{{ payment_numbers.nagad or 'অ্যাডমিন পরে যুক্ত করবেন' }}</b><br>
+    <span class="muted">টাকা পাঠানোর আগে নম্বরটি অ্যাডমিনের সঙ্গে নিশ্চিত করুন। স্বয়ংক্রিয় পেমেন্ট গেটওয়ে নেই; অ্যাডমিন ম্যানুয়ালি যাচাই করবেন।</span></div>
+    <label>যে নম্বর থেকে টাকা পাঠিয়েছেন</label><input name="payment_number" inputmode="numeric">
+    <label>ট্রানজেকশন আইডি (অনলাইন পেমেন্ট হলে)</label><input name="payment_txn">
+    <button>অর্ডার নিশ্চিত করুন</button></form></div>
+    """, product=product, payment_numbers=payment_numbers)
+
+
+def save_private_nid(file):
+    if not file or not file.filename: raise ValueError("NID ছবি দিন।")
+    filename=secure_filename(file.filename)
+    ext=filename.rsplit(".",1)[-1].lower() if "." in filename else ""
+    if ext not in {"jpg","jpeg","png","webp"}: raise ValueError("JPG, PNG বা WEBP ছবি দিন।")
+    stored=secrets.token_hex(20)+"."+ext
+    file.save(os.path.join(PRIVATE_UPLOAD_DIR,stored))
+    return stored
+
+@app.route("/rank/apply", methods=["GET","POST"])
+@login_required
+def rank_apply():
+    member=current_member()
+    with db() as c:
+        eligible=rank_qualification(c,member["id"])
+        pending=c.execute("SELECT id FROM rank_applications WHERE member_id=? AND status='pending'",(member["id"],)).fetchone()
+        if request.method=="POST":
+            if not eligible or (member["rank"] in RANKS and RANKS.index(eligible) <= RANKS.index(member["rank"])): flash("নতুন উচ্চতর পদবির যোগ্যতা এখনো পূরণ হয়নি।","error")
+            elif pending: flash("আপনার একটি আবেদন যাচাইয়ের অপেক্ষায় আছে।","error")
+            else:
+                try:
+                    front=save_private_nid(request.files.get("nid_front")); back=save_private_nid(request.files.get("nid_back"))
+                    c.execute("INSERT INTO rank_applications(member_id,requested_rank,nid_front,nid_back) VALUES(?,?,?,?)",(member["id"],eligible,front,back))
+                    flash("পদবির আবেদন জমা হয়েছে। অ্যাডমিন যাচাই করবেন।","ok")
+                except ValueError as e: flash(str(e),"error")
+                return redirect(url_for("rank_apply"))
+        apps=c.execute("SELECT * FROM rank_applications WHERE member_id=? ORDER BY id DESC",(member["id"],)).fetchall()
+    return page("পদবির আবেদন", """<div class='card'><h1>পদবির আবেদন</h1><p>বর্তমান পদবি: {{ member.rank or 'নেই' }}</p><p>যোগ্য সর্বোচ্চ পদবি: {{ eligible or 'এখনো যোগ্য নন' }}</p><p>Starter: ৩টি আলাদা শাখায় ১০ জন করে সক্রিয় ক্রেতা। পরের পদবিগুলোতে ৩টি আলাদা শাখায় আগের পদবির ৩ জন করে প্রয়োজন।</p>
+    <h3>পদবি ও কমিশন/পুরস্কার</h3><ul><li>Starter — ১%</li><li>Bronze — ১%, কক্সবাজার ভ্রমণ ও ৳৫,০০০</li><li>Silver — ০.৮০%, পরিবারের জন্য কক্সবাজার ভ্রমণের সুযোগ</li><li>Gold — ০.৭০%, ১০০ সিসি মোটরসাইকেল</li><li>Platinum — ০.৬০%, ১৫০ সিসি মোটরসাইকেল</li><li>Diamond — ০.৫০%, ৳৫,০০,০০০</li></ul><p class='muted'>সব সদস্যের পদবি কমিশন মিলিয়ে প্রতি অর্ডারের নিট লাভের সর্বোচ্চ ৪.৬%।</p>
+    <form method='post' enctype='multipart/form-data'><label>NID কার্ডের সামনের ছবি</label><input type='file' name='nid_front' accept='image/*' required><label>NID কার্ডের পেছনের ছবি</label><input type='file' name='nid_back' accept='image/*' required><button {% if not eligible or pending %}disabled{% endif %}>আবেদন জমা দিন</button></form></div>
+    <div class='card'><h2>আবেদনের অবস্থা</h2>{% for a in apps %}<p>{{ a.requested_rank }} — {{ a.status }} — {{ a.created_at }}</p>{% else %}<p>কোনো আবেদন নেই।</p>{% endfor %}</div>""",member=member,eligible=eligible,pending=pending,apps=apps)
+
+@app.route("/withdraw", methods=["GET","POST"])
+@login_required
+def withdraw():
+    member=current_member()
+    with db() as c:
+        earned=c.execute("SELECT COALESCE(SUM(amount),0) n FROM commission_entries WHERE member_id=? AND status='approved'",(member["id"],)).fetchone()["n"]
+        paid=c.execute("SELECT COALESCE(SUM(amount),0) n FROM withdrawals WHERE member_id=? AND status IN ('pending','paid')",(member["id"],)).fetchone()["n"]
+        rows=c.execute("SELECT * FROM withdrawals WHERE member_id=? ORDER BY id DESC",(member["id"],)).fetchall()
+        if request.method=="POST":
+            try: amount=float(request.form.get("amount","0"))
+            except ValueError: amount=0
+            method=request.form.get("method",""); number=request.form.get("account_number","").strip()
+            if amount<=0 or amount>max(0,earned-paid) or method not in {"bkash","nagad"} or len(number)!=11 or not number.startswith("01") or not number.isdigit():
+                flash("উত্তোলনের পরিমাণ, পদ্ধতি বা নম্বর সঠিক নয়।","error")
+            else:
+                c.execute("INSERT INTO withdrawals(member_id,amount,method,account_number) VALUES(?,?,?,?)",(member["id"],amount,method,number))
+                flash("উত্তোলনের আবেদন জমা হয়েছে।","ok"); return redirect(url_for("withdraw"))
+    return page("কমিশন উত্তোলন","""<div class='card'><h1>কমিশন উত্তোলন</h1><p>অনুমোদিত কমিশন: ৳{{ '%.2f'|format(earned) }}</p><p>আবেদন/পরিশোধে আটকে: ৳{{ '%.2f'|format(paid) }}</p><p>উত্তোলনযোগ্য: ৳{{ '%.2f'|format(earned-paid) }}</p><form method='post'><label>টাকার পরিমাণ</label><input name='amount' type='number' min='1' step='.01' required><label>পদ্ধতি</label><select name='method'><option value='bkash'>বিকাশ</option><option value='nagad'>নগদ</option></select><label>নিজের নম্বর</label><input name='account_number' pattern='01[0-9]{9}' maxlength='11' required><button>উত্তোলনের আবেদন</button></form></div><div class='card'><h2>আবেদনের ইতিহাস</h2>{% for x in rows %}<p>৳{{ '%.2f'|format(x.amount) }} — {{ x.method }} — {{ x.status }}</p>{% else %}<p>কোনো আবেদন নেই।</p>{% endfor %}</div>""",earned=earned,paid=paid,rows=rows)
+
+@app.route("/admin/rank/<int:aid>/<decision>",methods=["POST"])
+@admin_required
+def review_rank(aid,decision):
+    if decision not in {"approve","reject"}: abort(400)
+    with db() as c:
+        a=c.execute("SELECT * FROM rank_applications WHERE id=? AND status='pending'",(aid,)).fetchone()
+        if not a: abort(404)
+        if decision=="approve":
+            eligible=rank_qualification(c,a["member_id"])
+            if RANKS.index(eligible) < RANKS.index(a["requested_rank"]) if eligible else True:
+                flash("বর্তমান যোগ্যতা আর মেলে না; অনুমোদন করা যায়নি।","error"); return redirect(url_for("admin"))
+            c.execute("UPDATE members SET rank=? WHERE id=?",(a["requested_rank"],a["member_id"]))
+            c.execute("UPDATE rank_applications SET status='approved',reviewed_at=CURRENT_TIMESTAMP WHERE id=?",(aid,))
+        else: c.execute("UPDATE rank_applications SET status='rejected',reviewed_at=CURRENT_TIMESTAMP WHERE id=?",(aid,))
+    flash("পদবির আবেদন আপডেট হয়েছে।","ok"); return redirect(url_for("admin"))
+
+@app.route("/private-nid/<path:filename>")
+@admin_required
+def private_nid(filename):
+    return send_from_directory(PRIVATE_UPLOAD_DIR,filename,as_attachment=True)
+
+@app.route("/admin/withdrawal/<int:wid>/<decision>",methods=["POST"])
+@admin_required
+def review_withdrawal(wid,decision):
+    if decision not in {"paid","rejected"}: abort(400)
+    with db() as c:
+        row=c.execute("SELECT * FROM withdrawals WHERE id=? AND status='pending'",(wid,)).fetchone()
+        if not row: abort(404)
+        c.execute("UPDATE withdrawals SET status=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?",(decision,wid))
+    flash("উত্তোলনের আবেদন আপডেট হয়েছে।","ok"); return redirect(url_for("admin"))
 
 
 @app.route("/admin")
@@ -496,11 +662,14 @@ def admin():
             LEFT JOIN members m ON m.id=ce.member_id
             JOIN orders o ON o.id=ce.order_id ORDER BY ce.id DESC LIMIT 500
         """).fetchall()
+        rank_apps = c.execute("SELECT a.*,m.name,m.kr_id FROM rank_applications a JOIN members m ON m.id=a.member_id WHERE a.status='pending' ORDER BY a.id").fetchall()
+        withdrawal_rows = c.execute("SELECT w.*,m.name,m.kr_id FROM withdrawals w JOIN members m ON m.id=w.member_id ORDER BY w.id DESC LIMIT 200").fetchall()
         commission_total = c.execute("""
             SELECT COALESCE(SUM(amount),0) n FROM commission_entries WHERE status='approved'
         """).fetchone()["n"]
     return page("অ্যাডমিন", """
     <h1>অ্যাডমিন প্যানেল</h1>
+    <div class="card"><h2>পেমেন্ট নম্বর সেটিংস</h2><p>কোম্পানির বিকাশ ও নগদ নম্বর পরে এখানে যোগ বা পরিবর্তন করুন।</p><a class="btn" href="{{ url_for('payment_settings') }}">নম্বর সেট করুন</a></div>
     <div class="card"><h2>নতুন অর্ডার: {{ pending_count }}টি</h2></div>
     <div class="grid">
     <div class="card"><div class="muted">ডেলিভারি সম্পন্ন বিক্রি</div><h2>৳{{ '%.2f'|format(totals.sales) }}</h2></div>
@@ -522,24 +691,53 @@ def admin():
     <a class="btn secondary" href="{{ url_for('edit_product',pid=p.id) }}">এডিট</a>
     <form method="post" action="{{ url_for('delete_product',pid=p.id) }}"><button class="danger">ডিলিট</button></form></td></tr>{% endfor %}</table></div>
     <div class="card"><h2>অর্ডার পরিচালনা</h2><table><tr><th>#</th><th>গ্রাহক</th><th>পণ্য</th><th>মোট</th><th>অবস্থা</th><th>পরিবর্তন</th></tr>
-    {% for o in orders %}<tr><td>{{ o.id }}</td><td>{{ o.customer_name }}<br>{{ o.customer_phone }}<br>{{ o.address }}<br>সদস্য: {{ o.member_name or 'অতিথি' }}</td>
+    {% for o in orders %}<tr><td>{{ o.id }}</td><td>{{ o.customer_name }}<br>{{ o.customer_phone }}<br>{{ o.address }}<br>পেমেন্ট: {{ o.payment_method }} {{ o.payment_number or '' }} {{ o.payment_txn or '' }}<br>সদস্য: {{ o.member_name or 'অতিথি' }}</td>
     <td>{{ o.product_name }} × {{ o.quantity }}</td><td>৳{{ '%.2f'|format(o.unit_price*o.quantity) }}</td><td>{{ o.status }}</td><td>
     <form method="post" action="{{ url_for('set_order',oid=o.id) }}"><select name="status">{% for s in ['pending','confirmed','shipped','delivered','cancelled','returned'] %}
     <option value="{{ s }}" {{ 'selected' if o.status==s else '' }}>{{ s }}</option>{% endfor %}</select><button>সেভ</button></form></td></tr>{% endfor %}</table></div>
-    <div class="card"><h2>সদস্য তালিকা</h2><table><tr><th>KR ID</th><th>নাম</th><th>মোবাইল</th><th>রেফারার</th><th>অবস্থা</th><th>অ্যাকশন</th></tr>
-    {% for m in members %}<tr><td>{{ m.kr_id }}</td><td>{{ m.name }}</td><td>{{ m.phone }}</td><td>{{ m.ref_code or '—' }}</td><td>{{ 'সক্রিয়' if m.active else 'বন্ধ' }}</td><td>
+    <div class="card"><h2>সদস্য তালিকা</h2><table><tr><th>KR ID</th><th>নাম</th><th>মোবাইল</th><th>রেফারার</th><th>পদবি</th><th>অবস্থা</th><th>অ্যাকশন</th></tr>
+    {% for m in members %}<tr><td>{{ m.kr_id }}</td><td>{{ m.name }}</td><td>{{ m.phone }}</td><td>{{ m.ref_code or '—' }}</td><td>{{ m.rank or '—' }}</td><td>{{ 'সক্রিয়' if m.active else 'বন্ধ' }}</td><td>
     {% if not m.is_admin %}<form method="post" action="{{ url_for('toggle_member',mid=m.id) }}"><button class="secondary">{{ 'বন্ধ' if m.active else 'চালু' }}</button></form>{% else %}অ্যাডমিন{% endif %}</td></tr>{% endfor %}</table></div>
     <div class="card"><h2>কোম্পানির অতিরিক্ত খরচ</h2><form method="post" action="{{ url_for('add_expense') }}">
     <label>খরচের নাম</label><input name="title" required><label>টাকার পরিমাণ</label><input name="amount" type="number" min="0.01" step="0.01" required>
     <label>বিবরণ</label><textarea name="note"></textarea><button>খরচ যোগ করুন</button></form>
     <table><tr><th>খরচ</th><th>টাকা</th><th>তারিখ</th></tr>{% for e in expense_rows %}<tr><td>{{ e.title }} {{ e.note }}</td><td>৳{{ '%.2f'|format(e.amount) }}</td><td>{{ e.created_at }}</td></tr>{% else %}<tr><td colspan="3">কোনো খরচ নেই।</td></tr>{% endfor %}</table></div>
-    <div class="card"><h2>কমিশন রেকর্ড</h2><p>ক্রেতা ১৯%; সর্বোচ্চ ১০ প্রজন্মে প্রত্যেকে ০.১%। অতিথি ক্রেতার ১৯% কোম্পানির অংশ।</p>
+    <div class="card"><h2>পদবির আবেদন যাচাই</h2><table><tr><th>সদস্য</th><th>পদবি</th><th>NID</th><th>অ্যাকশন</th></tr>{% for a in rank_apps %}<tr><td>{{ a.name }} ({{ a.kr_id }})</td><td>{{ a.requested_rank }}</td><td><a href="{{ url_for('private_nid',filename=a.nid_front) }}">সামনে</a> / <a href="{{ url_for('private_nid',filename=a.nid_back) }}">পেছনে</a></td><td><form method="post" action="{{ url_for('review_rank',aid=a.id,decision='approve') }}"><button>অনুমোদন</button></form><form method="post" action="{{ url_for('review_rank',aid=a.id,decision='reject') }}"><button class="danger">বাতিল</button></form></td></tr>{% else %}<tr><td colspan="4">কোনো অপেক্ষমাণ আবেদন নেই।</td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>কমিশন উত্তোলন আবেদন</h2><table><tr><th>সদস্য</th><th>টাকা</th><th>পদ্ধতি/নম্বর</th><th>অ্যাকশন</th></tr>{% for w in withdrawal_rows %}<tr><td>{{ w.name }} ({{ w.kr_id }})</td><td>৳{{ '%.2f'|format(w.amount) }}</td><td>{{ w.method }} — {{ w.account_number }}</td><td>{% if w.status=='pending' %}<form method="post" action="{{ url_for('review_withdrawal',wid=w.id,decision='paid') }}"><button>পরিশোধ</button></form><form method="post" action="{{ url_for('review_withdrawal',wid=w.id,decision='rejected') }}"><button class="danger">বাতিল</button></form>{% else %}{{ w.status }}{% endif %}</td></tr>{% else %}<tr><td colspan="4">কোনো আবেদন নেই।</td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>কমিশন রেকর্ড</h2><p>অর্ডারকারী ৫%, প্রথম প্রজন্ম ৫%, ২য়–১০ম প্রজন্মে মোট ১০%; পদবি কমিশনের সম্মিলিত সর্বোচ্চ সীমা ৪.৬%। কোম্পানির অংশ ৪০%।</p>
     <table><tr><th>অর্ডার</th><th>সদস্য</th><th>ধরন</th><th>প্রজন্ম</th><th>টাকা</th><th>অবস্থা</th></tr>
     {% for x in commission_rows %}<tr><td>#{{ x.oid }}</td><td>{{ x.name or '—' }} ({{ x.kr_id or '—' }})</td><td>{{ x.commission_key }}</td><td>{{ x.generation }}</td><td>৳{{ '%.2f'|format(x.amount) }}</td><td>{{ x.status }}</td></tr>
     {% else %}<tr><td colspan="6">এখনো কমিশন নেই।</td></tr>{% endfor %}</table></div>
     """, members=members, orders=orders, products=products, pending_count=pending_count,
     totals=totals, expense_total=expense_total, expense_rows=expense_rows,
-    commission_rows=commission_rows, commission_total=commission_total)
+    commission_rows=commission_rows, commission_total=commission_total, rank_apps=rank_apps, withdrawal_rows=withdrawal_rows)
+
+
+@app.route("/admin/payment-settings", methods=["GET", "POST"])
+@admin_required
+def payment_settings():
+    with db() as c:
+        if request.method == "POST":
+            bkash = request.form.get("company_bkash", "").strip()
+            nagad = request.form.get("company_nagad", "").strip()
+            for label, number in (("বিকাশ", bkash), ("নগদ", nagad)):
+                if number and (len(number) != 11 or not number.startswith("01") or not number.isdigit()):
+                    flash(f"{label} কোম্পানি নম্বর ১১ সংখ্যার সঠিক বাংলাদেশি মোবাইল নম্বর হতে হবে।", "error")
+                    break
+            else:
+                c.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('company_bkash',?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (bkash,))
+                c.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('company_nagad',?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (nagad,))
+                flash("কোম্পানির পেমেন্ট নম্বর সংরক্ষণ হয়েছে।", "ok")
+                return redirect(url_for("payment_settings"))
+        bkash = get_setting(c, "company_bkash")
+        nagad = get_setting(c, "company_nagad")
+    return page("পেমেন্ট নম্বর সেটিংস", """
+    <div class="card"><h1>কোম্পানির পেমেন্ট নম্বর</h1>
+    <p>এখানে কোম্পানির টাকা গ্রহণের বিকাশ ও নগদ নম্বর দিন। ফাঁকা রাখলে অর্ডার পেজে “অ্যাডমিন পরে যুক্ত করবেন” দেখাবে।</p>
+    <form method="post"><label>কোম্পানির বিকাশ নম্বর</label><input name="company_bkash" inputmode="numeric" pattern="01[0-9]{9}" maxlength="11" value="{{ bkash }}" placeholder="01XXXXXXXXX">
+    <label>কোম্পানির নগদ নম্বর</label><input name="company_nagad" inputmode="numeric" pattern="01[0-9]{9}" maxlength="11" value="{{ nagad }}" placeholder="01XXXXXXXXX">
+    <button>সংরক্ষণ করুন</button> <a class="btn secondary" href="{{ url_for('admin') }}">অ্যাডমিনে ফিরুন</a></form></div>
+    """, bkash=bkash, nagad=nagad)
 
 
 @app.route("/admin/product/add", methods=["POST"])
