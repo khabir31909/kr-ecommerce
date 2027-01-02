@@ -1,0 +1,28 @@
+{
+  "candidate": "KR_ECOMMERCE_CANDIDATE",
+  "python_syntax": "PASS",
+  "isolated_sqlite_tests": "PASS",
+  "source_lines": 1541,
+  "flask_routes": 42,
+  "not_production_ready": [
+    "CSRF protection not implemented",
+    "Production secret-key fallback remains and must be removed/enforced",
+    "Flask runtime/browser tests not run in this environment",
+    "Backup restore rehearsal not run",
+    "Live database migration rehearsal not run",
+    "SMS/courier/payment provider APIs are not connected"
+  ],
+  "product_categories": [
+    "Garments",
+    "Electronics",
+    "Cosmetics",
+    "Consumer",
+    "Food Supplement"
+  ],
+  "category_feature_checks": "PASS: exact category set, admin add/edit wiring, shop filtering, legacy SQLite migration default",
+  "flask_runtime_browser_tests": "NOT RUN: Flask/Werkzeug dependencies unavailable in offline build environment",
+  "sha256": "8d1e3c120d10c4b44a342ef5613425a9ecfca812485c225e6e19bf6b93a0fc7f",
+  "deployment_startup_fix": "PASS: gunicorn added to requirements.txt; Procfile command resolves after dependency installation",
+  "requirements_checked": "PASS: Flask, Werkzeug, Pillow, qrcode, gunicorn declared",
+  "production_deploy": "NOT VERIFIED: must deploy on Render and inspect runtime logs"
+}
